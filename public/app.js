@@ -38,22 +38,67 @@ async function loadDashboard() {
     $("#pageTitle").textContent = `Welcome, ${state.user.full_name.split(" ")[0]}.`;
   } catch (error) { toast(error.message); }
 }
-function navigate(view) {
+function navigate(view, options = {}) {
+  const allowedViews = state.user?.role === "teacher"
+    ? ["overview", "timetable"]
+    : panels;
+  if (!allowedViews.includes(view)) return;
+
   state.view = view;
-  panels.forEach(name => {
-    const id = name === "overview" ? "overviewPanel" : name === "timetable" ? "timetablePanel" : name === "imports" ? "importsPanel" : "genericPanel";
-    const el = document.getElementById(id);
-    if (el && (name === view || (view !== "overview" && view !== "timetable" && view !== "imports" && name === "classes"))) el.hidden = false;
-    else if (el) el.hidden = true;
+  const panelByView = {
+    overview: "overviewPanel",
+    timetable: "timetablePanel",
+    imports: "importsPanel",
+    classes: "genericPanel",
+    teachers: "genericPanel",
+    academic: "genericPanel",
+    distribution: "genericPanel",
+    history: "genericPanel"
+  };
+
+  // Hide each physical panel once. The management views share one panel,
+  // so iterating over logical views here used to hide it again after showing it.
+  ["overviewPanel", "timetablePanel", "importsPanel", "genericPanel"].forEach(id => {
+    const panel = document.getElementById(id);
+    if (panel) panel.hidden = id !== panelByView[view];
   });
-  const titles = { overview:"Overview", timetable:"My timetable", imports:"Import timetable", classes:"Classes & programmes", teachers:"Teachers", academic:"Academic years", distribution:"WhatsApp distribution", history:"Versions & history" };
-  $("#breadcrumb").textContent = titles[view] || "Overview";
-  $("#pageTitle").textContent = titles[view] || "Overview";
-  $("#pageSubtitle").textContent = view === "timetable" ? "Your published teaching schedule." : "Manage your school's timetable workspace.";
-  document.querySelectorAll(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.view === view));
+
+  const titles = {
+    overview: "Overview",
+    timetable: "My timetable",
+    imports: "Import timetable",
+    classes: "Classes & programmes",
+    teachers: "Teachers",
+    academic: "Academic years",
+    distribution: "WhatsApp distribution",
+    history: "Versions & history"
+  };
+  const title = titles[view] || "Overview";
+  $("#breadcrumb").textContent = title;
+  $("#pageTitle").textContent = title;
+  $("#pageSubtitle").textContent = view === "timetable"
+    ? "Your published teaching schedule."
+    : view === "overview"
+      ? "Here is what's happening with your timetable."
+      : "Manage your school's timetable workspace.";
+
+  document.querySelectorAll(".nav-item").forEach(el => {
+    const active = el.dataset.view === view;
+    el.classList.toggle("active", active);
+    if (active) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
+  });
+
   $("#sidebar").classList.remove("open");
+  if (options.pushHistory !== false) {
+    const url = new URL(window.location.href);
+    url.searchParams.set("view", view);
+    window.history.pushState({ view }, "", url);
+  }
   if (view === "timetable") loadTimetable();
-  if (["classes","teachers","academic","distribution","history"].includes(view)) renderManagement(view);
+  if (["classes", "teachers", "academic", "distribution", "history"].includes(view)) {
+    renderManagement(view);
+  }
 }
 async function loadTimetable() {
   const target = $("#timetableContent"); target.textContent = "Loading timetable…";
