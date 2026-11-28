@@ -393,15 +393,15 @@ app.post("/api/timetable-versions/:versionId/entries", auth(adminRoles), asyncRo
   }).safeParse(req.body);
   if (!input.success) return res.status(400).json({ error: "Invalid lesson details." });
   if (timeToSeconds(input.data.ends_at) <= timeToSeconds(input.data.starts_at)) return res.status(400).json({ error: "Lesson end time must be after its start time." });
-  const version = await query("SELECT id,academic_year_id,status FROM timetable_versions WHERE id=$1 AND school_id=$2", [req.params.versionId,req.user.school_id]);
+  const version = await query("SELECT id,academic_year_id,status,effective_from,effective_to FROM timetable_versions WHERE id=$1 AND school_id=$2", [req.params.versionId,req.user.school_id]);
   if (!version.rowCount) return res.status(404).json({ error: "Timetable version not found." });
   if (!["draft","review"].includes(version.rows[0].status)) return res.status(409).json({ error: "Only draft or review versions can be edited." });
   const assignment = await query(
     `SELECT 1 FROM teacher_assignments
      WHERE school_id=$1 AND academic_year_id=$2 AND class_id=$3 AND subject_id=$4 AND teacher_id=$5
-       AND (effective_from IS NULL OR effective_from<=CURRENT_DATE)
-       AND (effective_to IS NULL OR effective_to>=CURRENT_DATE) LIMIT 1`,
-    [req.user.school_id,version.rows[0].academic_year_id,input.data.class_id,input.data.subject_id,input.data.teacher_id]
+       AND (effective_from IS NULL OR effective_from<=COALESCE($6::date,CURRENT_DATE))
+       AND (effective_to IS NULL OR effective_to>=COALESCE($6::date,CURRENT_DATE)) LIMIT 1`,
+    [req.user.school_id,version.rows[0].academic_year_id,input.data.class_id,input.data.subject_id,input.data.teacher_id,version.rows[0].effective_from]
   );
   if (!assignment.rowCount) return res.status(400).json({ error: "This teacher is not assigned to this subject and class for the selected academic year. Update teacher assignments first." });
   const clash = await query(
@@ -433,9 +433,9 @@ app.post("/api/timetable-versions/:versionId/validate", auth(adminRoles), asyncR
       WHERE e.school_id=$1 AND e.version_id=$2 AND NOT EXISTS (
         SELECT 1 FROM teacher_assignments a WHERE a.school_id=e.school_id AND a.academic_year_id=$3
           AND a.class_id=e.class_id AND a.subject_id=e.subject_id AND a.teacher_id=e.teacher_id
-          AND (a.effective_from IS NULL OR a.effective_from<=CURRENT_DATE)
-          AND (a.effective_to IS NULL OR a.effective_to>=CURRENT_DATE))`,
-      [req.user.school_id,req.params.versionId,version.rows[0].academic_year_id])
+          AND (a.effective_from IS NULL OR a.effective_from<=COALESCE($4::date,CURRENT_DATE))
+          AND (a.effective_to IS NULL OR a.effective_to>=COALESCE($4::date,CURRENT_DATE)))`,
+      [req.user.school_id,req.params.versionId,version.rows[0].academic_year_id,version.rows[0].effective_from])
   ]);
   const report = { lessonCount:empty.rows[0].count, teacherClashes:teacherClashes.rows[0].count, classClashes:classClashes.rows[0].count, unassignedLessons:unassigned.rows[0].count };
   const valid = report.lessonCount > 0 && report.teacherClashes === 0 && report.classClashes === 0 && report.unassignedLessons === 0;
@@ -474,7 +474,6 @@ app.get("/api/timetable-versions/:versionId/impact", auth(adminRoles), asyncRout
 }));
 
 app.post("/api/timetable-versions/:versionId/publish", auth(["owner","school_admin"]), asyncRoute(async (req, res) => {
-  if (!pool) return res.status(503).json({error:"Database is not configured."});
   if (!pool) return res.status(503).json({error:"Database is not configured."});
   const client = await pool.connect();
   try {
