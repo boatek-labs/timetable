@@ -276,6 +276,30 @@ app.post("/api/classes", auth(adminRoles), asyncRoute(async (req,res) => {
   res.status(201).json({class:rows[0]});
 }));
 
+
+app.get("/api/programmes", auth(), asyncRoute(async (req,res) => {
+  const {rows}=await query("SELECT id,name,code FROM programmes WHERE school_id=$1 ORDER BY name",[req.user.school_id]);
+  res.json({programmes:rows});
+}));
+
+app.post("/api/programmes", auth(adminRoles), asyncRoute(async (req,res) => {
+  const input=z.object({name:z.string().min(2).max(100),code:z.string().max(30).optional().nullable()}).safeParse(req.body);
+  if(!input.success) return res.status(400).json({error:"Enter a valid programme name."});
+  const {rows}=await query("INSERT INTO programmes(school_id,name,code) VALUES($1,$2,$3) RETURNING id,name,code",[req.user.school_id,input.data.name,input.data.code || null]);
+  res.status(201).json({programme:rows[0]});
+}));
+
+app.get("/api/teacher-assignments", auth(adminRoles), asyncRoute(async (req,res) => {
+  const {rows}=await query(
+    `SELECT a.id,y.label AS academic_year,c.display_name AS class_name,s.name AS subject_name,t.full_name AS teacher_name
+     FROM teacher_assignments a JOIN academic_years y ON y.id=a.academic_year_id AND y.school_id=a.school_id
+     JOIN school_classes c ON c.id=a.class_id AND c.school_id=a.school_id
+     JOIN subjects s ON s.id=a.subject_id AND s.school_id=a.school_id
+     JOIN teachers t ON t.id=a.teacher_id AND t.school_id=a.school_id
+     WHERE a.school_id=$1 ORDER BY y.starts_on DESC,c.display_name,s.name`,[req.user.school_id]);
+  res.json({assignments:rows});
+}));
+
 app.post("/api/teacher-assignments", auth(adminRoles), asyncRoute(async (req,res) => {
   const input=z.object({academic_year_id:z.string().uuid(),class_id:z.string().uuid(),subject_id:z.string().uuid(),teacher_id:z.string().uuid(),effective_from:z.string().date().optional().nullable(),effective_to:z.string().date().optional().nullable()}).safeParse(req.body);
   if(!input.success) return res.status(400).json({error:"Select a valid academic year, class, subject and teacher."});
