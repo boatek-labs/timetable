@@ -91,7 +91,10 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
   res.json({ token, user: { id: user.id, school_id: user.school_id, full_name: user.full_name, email: user.email, role: user.role } });
 }));
 
-app.get("/api/me", auth(), (req, res) => res.json({ user: req.user }));
+app.get("/api/me", auth(), asyncRoute(async (req, res) => {
+  const school = await query("SELECT name,slug FROM schools WHERE id=$1",[req.user.school_id]);
+  res.json({ user: req.user, school: school.rows[0] || null });
+}));
 
 app.get("/api/dashboard", auth(), asyncRoute(async (req, res) => {
   const active = await query(
@@ -193,6 +196,123 @@ app.post("/api/setup/bootstrap", asyncRoute(async (req, res) => {
     await client.query("COMMIT");
     res.status(201).json({ school: school.rows[0], owner: owner.rows[0], message: "School workspace created. Remove BOOTSTRAP_SECRET from deployment settings after setup." });
   } catch (error) { await client.query("ROLLBACK"); throw error; }
+  finally { client.release(); }
+}));
+
+
+app.get("/api/teachers", auth(adminRoles), asyncRoute(async (req,res) => {
+  const {rows}=await query(
+    `SELECT t.id,t.full_name,t.staff_code,t.phone_e164,t.whatsapp_opt_in,
+      (t.whatsapp_verified_at IS NOT NULL) AS whatsapp_verified,u.email,t.is_active
+     FROM teachers t LEFT JOIN users u ON u.id=t.user_id AND u.school_id=t.school_id
+     WHERE t.school_id=$1 ORDER BY t.full_name`,[req.user.school_id]);
+  res.json({teachers:rows});
+}));
+
+app.post("/api/teachers", auth(["owner","school_admin"]), asyncRoute(async (req,res) => {
+  const input=z.object({
+    full_name:z.string().min(2).max(120),email:z.string().email().max(254),
+    initial_password:z.string().min(12).max(128),staff_code:z.string().max(40).optional().nullable(),
+    phone_e164:z.string().regex(/^\\+[1-9]\\d{7,14}$/).optional().nullable(),
+    whatsapp_opt_in:z.boolean().default(false)
+  }).safeParse(req.body);
+  if(!input.success) return res.status(400).json({error:"Provide a name, valid email, 12+ character initial password and optional E.164 phone number."});
+  const client=await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const hash=await bcrypt.hash(input.data.initial_password,12);
+    const user=await client.query(
+      "INSERT INTO users(school_id,full_name,email,password_hash,role) VALUES($1,$2,lower($3),$4,'teacher') RETURNING id,full_name,email",
+      [req.user.school_id,input.data.full_name,input.data.email,hash]);
+    const teacher=await client.query(
+      "INSERT INTO teachers(school_id,user_id,staff_code,full_name,phone_e164,whatsapp_opt_in) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,full_name,staff_code,phone_e164,whatsapp_opt_in",
+      [req.user.school_id,user.rows[0].id,input.data.staff_code || null,input.data.full_name,input.data.phone_e164 || null,input.data.whatsapp_opt_in]);
+    await client.query("INSERT INTO audit_logs(school_id,actor_user_id,action,entity_type,entity_id) VALUES($1,$2,'teacher.created','teacher',$3)",[req.user.school_id,req.user.id,teacher.rows[0].id]);
+    await client.query("COMMIT");
+    res.status(201).json({teacher:teacher.rows[0],login:user.rows[0]});
+  } catch(error) { await client.query("ROLLBACK"); throw error; }
+  finally { client.release(); }
+}));
+
+app.get("/api/academic-years", auth(), asyncRoute(async (req,res) => {
+  const {rows}=await query("SELECT id,label,starts_on,ends_on,status FROM academic_years WHERE school_id=$1 ORDER BY starts_on DESC",[req.user.school_id]);
+  res.json({academicYears:rows});
+}));
+
+app.post("/api/academic-years", auth(["owner","school_admin"]), asyncRoute(async (req,res) => {
+  const input=z.object({label:z.string().min(4).max(40),starts_on:z.string().date(),ends_on:z.string().date(),status:z.enum(["planning","active"]).default("planning")}).safeParse(req.body);
+  if(!input.success || input.data.ends_on<=input.data.starts_on) return res.status(400).json({error:"Enter a valid academic-year label and date range."});
+  const client=await pool.connect();
+  try {
+    await client.query("BEGIN");
+    if(input.data.status==="active") await client.query("UPDATE academic_years SET status='completed' WHERE school_id=$1 AND status='active'",[req.user.school_id]);
+    const result=await client.query(
+      "INSERT INTO academic_years(school_id,label,starts_on,ends_on,status) VALUES($1,$2,$3,$4,$5) RETURNING id,label,starts_on,ends_on,status",
+      [req.user.school_id,input.data.label,input.data.starts_on,input.data.ends_on,input.data.status]);
+    await client.query("COMMIT");
+    res.status(201).json({academicYear:result.rows[0]});
+  } catch(error) { await client.query("ROLLBACK"); throw error; }
+  finally { client.release(); }
+}));
+
+app.get("/api/subjects", auth(), asyncRoute(async (req,res) => {
+  const {rows}=await query("SELECT id,name,code FROM subjects WHERE school_id=$1 ORDER BY name",[req.user.school_id]);
+  res.json({subjects:rows});
+}));
+
+app.post("/api/subjects", auth(adminRoles), asyncRoute(async (req,res) => {
+  const input=z.object({name:z.string().min(2).max(100),code:z.string().max(30).optional().nullable()}).safeParse(req.body);
+  if(!input.success) return res.status(400).json({error:"Enter a valid subject name."});
+  const {rows}=await query("INSERT INTO subjects(school_id,name,code) VALUES($1,$2,$3) RETURNING id,name,code",[req.user.school_id,input.data.name,input.data.code || null]);
+  res.status(201).json({subject:rows[0]});
+}));
+
+app.post("/api/classes", auth(adminRoles), asyncRoute(async (req,res) => {
+  const input=z.object({academic_year_id:z.string().uuid(),programme_id:z.string().uuid().optional().nullable(),level:z.number().int().min(1).max(3),stream:z.string().max(40).optional(),display_name:z.string().min(2).max(100)}).safeParse(req.body);
+  if(!input.success) return res.status(400).json({error:"Enter a valid academic year, class level and display name."});
+  const {rows}=await query(
+    "INSERT INTO school_classes(school_id,academic_year_id,programme_id,level,stream,display_name) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,display_name,level,stream",
+    [req.user.school_id,input.data.academic_year_id,input.data.programme_id || null,input.data.level,input.data.stream || "",input.data.display_name]);
+  res.status(201).json({class:rows[0]});
+}));
+
+app.post("/api/teacher-assignments", auth(adminRoles), asyncRoute(async (req,res) => {
+  const input=z.object({academic_year_id:z.string().uuid(),class_id:z.string().uuid(),subject_id:z.string().uuid(),teacher_id:z.string().uuid(),effective_from:z.string().date().optional().nullable(),effective_to:z.string().date().optional().nullable()}).safeParse(req.body);
+  if(!input.success) return res.status(400).json({error:"Select a valid academic year, class, subject and teacher."});
+  const cls=await query("SELECT id FROM school_classes WHERE id=$1 AND school_id=$2 AND academic_year_id=$3",[input.data.class_id,req.user.school_id,input.data.academic_year_id]);
+  if(!cls.rowCount) return res.status(400).json({error:"The class does not belong to the selected academic year."});
+  const {rows}=await query(
+    "INSERT INTO teacher_assignments(school_id,academic_year_id,class_id,subject_id,teacher_id,effective_from,effective_to) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+    [req.user.school_id,input.data.academic_year_id,input.data.class_id,input.data.subject_id,input.data.teacher_id,input.data.effective_from || null,input.data.effective_to || null]);
+  res.status(201).json({assignment_id:rows[0].id});
+}));
+
+// Promotion creates next-year class records and history links, but deliberately copies no teacher assignments.
+app.post("/api/academic-years/:yearId/promote-classes", auth(["owner","school_admin"]), asyncRoute(async (req,res) => {
+  const input=z.object({target_academic_year_id:z.string().uuid(),mappings:z.array(z.object({from_class_id:z.string().uuid(),display_name:z.string().min(2).max(100)})).min(1)}).safeParse(req.body);
+  if(!input.success) return res.status(400).json({error:"Provide the destination academic year and at least one class mapping."});
+  const sourceYear=await query("SELECT id FROM academic_years WHERE id=$1 AND school_id=$2",[req.params.yearId,req.user.school_id]);
+  const targetYear=await query("SELECT id FROM academic_years WHERE id=$1 AND school_id=$2",[input.data.target_academic_year_id,req.user.school_id]);
+  if(!sourceYear.rowCount || !targetYear.rowCount || req.params.yearId===input.data.target_academic_year_id) return res.status(400).json({error:"Choose two different academic years belonging to this school."});
+  const client=await pool.connect(),created=[];
+  try {
+    await client.query("BEGIN");
+    for(const mapping of input.data.mappings) {
+      const source=await client.query("SELECT id,level,programme_id,stream,display_name FROM school_classes WHERE id=$1 AND school_id=$2 AND academic_year_id=$3 FOR UPDATE",[mapping.from_class_id,req.user.school_id,req.params.yearId]);
+      if(!source.rowCount) throw Object.assign(new Error("A source class was not found in the selected academic year."),{status:400});
+      if(source.rows[0].level>=3) throw Object.assign(new Error("SHS 3 classes are graduating and cannot be promoted to another SHS level."),{status:400});
+      const next=await client.query(
+        "INSERT INTO school_classes(school_id,academic_year_id,programme_id,level,stream,display_name) VALUES($1,$2,$3,$4,$5,$6) RETURNING id,display_name,level",
+        [req.user.school_id,input.data.target_academic_year_id,source.rows[0].programme_id,source.rows[0].level+1,source.rows[0].stream,mapping.display_name]);
+      await client.query(
+        "INSERT INTO cohort_promotions(school_id,from_academic_year_id,to_academic_year_id,from_class_id,to_class_id,status,created_by) VALUES($1,$2,$3,$4,$5,'completed',$6)",
+        [req.user.school_id,req.params.yearId,input.data.target_academic_year_id,mapping.from_class_id,next.rows[0].id,req.user.id]);
+      created.push(next.rows[0]);
+    }
+    await client.query("INSERT INTO audit_logs(school_id,actor_user_id,action,entity_type,details) VALUES($1,$2,'classes.promoted','academic_year',$3::jsonb)",[req.user.school_id,req.user.id,JSON.stringify({from: req.params.yearId,to:input.data.target_academic_year_id,created:created.length,teacherAssignmentsCopied:false})]);
+    await client.query("COMMIT");
+    res.status(201).json({createdClasses:created,teacherAssignmentsCopied:false,message:"Classes were promoted. Create fresh teacher assignments for the new academic year; previous-year assignments and timetables remain unchanged."});
+  } catch(error) { await client.query("ROLLBACK"); throw error; }
   finally { client.release(); }
 }));
 
