@@ -351,6 +351,16 @@ app.post("/api/academic-years/:yearId/promote-classes", auth(["owner","school_ad
   finally { client.release(); }
 }));
 
+app.get("/api/audit-logs", auth(adminRoles), asyncRoute(async (req,res) => {
+  const limit=Math.min(Math.max(Number.parseInt(req.query.limit,10)||50,1),100);
+  const {rows}=await query(
+    `SELECT l.id,l.action,l.entity_type,l.entity_id,l.details,l.created_at,u.full_name AS actor_name
+     FROM audit_logs l LEFT JOIN users u ON u.id=l.actor_user_id AND u.school_id=l.school_id
+     WHERE l.school_id=$1 ORDER BY l.created_at DESC,l.id DESC LIMIT $2`,
+    [req.user.school_id,limit]);
+  res.json({logs:rows});
+}));
+
 app.get("/api/timetable-versions", auth(adminRoles), asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT v.id,v.version_number,v.title,v.status,v.effective_from,v.effective_to,v.created_at,
