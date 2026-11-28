@@ -373,7 +373,7 @@ app.post("/api/timetable-versions", auth(adminRoles), asyncRoute(async (req, res
     effective_from: z.string().date().optional().nullable(),
     effective_to: z.string().date().optional().nullable()
   }).safeParse(req.body);
-  if (!input.success) return res.status(400).json({ error: "Enter a valid academic year, title and effective date range." });
+  if (!input.success || (input.data.effective_from && input.data.effective_to && input.data.effective_to < input.data.effective_from)) return res.status(400).json({ error: "Enter a valid academic year, title and effective date range." });
   const year = await query("SELECT id FROM academic_years WHERE id=$1 AND school_id=$2", [input.data.academic_year_id, req.user.school_id]);
   if (!year.rowCount) return res.status(404).json({ error: "Academic year not found in this school." });
   if (input.data.term_id) {
@@ -426,7 +426,7 @@ app.post("/api/timetable-versions/:versionId/entries", auth(adminRoles), asyncRo
 }));
 
 app.post("/api/timetable-versions/:versionId/validate", auth(adminRoles), asyncRoute(async (req, res) => {
-  const version = await query("SELECT id,academic_year_id,status FROM timetable_versions WHERE id=$1 AND school_id=$2", [req.params.versionId,req.user.school_id]);
+  const version = await query("SELECT id,academic_year_id,status,effective_from FROM timetable_versions WHERE id=$1 AND school_id=$2", [req.params.versionId,req.user.school_id]);
   if (!version.rowCount) return res.status(404).json({ error: "Timetable version not found." });
   const [empty, teacherClashes, classClashes, unassigned] = await Promise.all([
     query("SELECT COUNT(*)::int AS count FROM timetable_entries WHERE school_id=$1 AND version_id=$2", [req.user.school_id,req.params.versionId]),
