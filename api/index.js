@@ -23,7 +23,7 @@ const pool = process.env.DATABASE_URL ? new Pool({
 app.set("trust proxy", 1);
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors({ origin: process.env.APP_URL ? [process.env.APP_URL] : true }));
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "1mb", verify: (req, _res, buffer) => { req.rawBody = Buffer.from(buffer); } }));
 app.use(express.urlencoded({ extended: false }));
 app.use("/api/auth", rateLimit({ windowMs: 15 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
 app.use(express.static("public"));
@@ -343,10 +343,106 @@ app.get("/api/whatsapp/webhook", (req, res) => {
   res.sendStatus(403);
 });
 
-app.post("/api/whatsapp/webhook", express.json({ type: "application/json" }), asyncRoute(async (req, res) => {
-  // Acknowledge quickly. Message signature validation should be enabled with WHATSAPP_APP_SECRET
-  // before accepting production traffic; webhook events are not treated as authenticated users.
+
+async function sendWhatsAppMessage(to, message) {
+  if (!process.env.WHATSAPP_ACCESS_TOKEN || !process.env.WHATSAPP_PHONE_NUMBER_ID) throw new Error("WhatsApp Cloud API credentials are not configured.");
+  const version = process.env.WHATSAPP_GRAPH_API_VERSION || "v22.0";
+  const response = await fetch(`https://graph.facebook.com/${version}/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`, {
+    method:"POST",
+    headers:{ Authorization:`Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`, "Content-Type":"application/json" },
+    body:JSON.stringify({ messaging_product:"whatsapp", recipient_type:"individual", to, type:"text", text:{preview_url:false,body:message} })
+  });
+  const data = await response.json().catch(()=>({}));
+  if (!response.ok) throw new Error(data.error?.message || "WhatsApp message delivery failed.");
+  return data.messages?.[0]?.id || null;
+}
+
+app.post("/api/whatsapp/dispatch", auth(["owner","school_admin"]), asyncRoute(async (req,res) => {
+  if (!process.env.WHATSAPP_ACCESS_TOKEN || !process.env.WHATSAPP_PHONE_NUMBER_ID) return res.status(503).json({error:"Configure WhatsApp Cloud API credentials before dispatching notifications."});
+  const pending = await query(
+    `SELECT q.id,q.payload,t.phone_e164,t.full_name FROM notification_queue q
+     JOIN teachers t ON t.id=q.teacher_id AND t.school_id=q.school_id
+     WHERE q.school_id=$1 AND q.channel='whatsapp' AND q.status='pending'
+       AND q.scheduled_at<=NOW() AND t.whatsapp_opt_in=TRUE AND t.whatsapp_verified_at IS NOT NULL
+     ORDER BY q.created_at LIMIT 50`,
+    [req.user.school_id]
+  );
+  let sent=0,failed=0;
+  for (const item of pending.rows) {
+    try {
+      const payload = item.payload || {};
+      const version = process.env.WHATSAPP_GRAPH_API_VERSION || "v22.0";
+      const response = await fetch(`https://graph.facebook.com/${version}/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,{
+        method:"POST",
+        headers:{Authorization:`Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,"Content-Type":"application/json"},
+        body:JSON.stringify({
+          messaging_product:"whatsapp",to:item.phone_e164.replace(/^\+/,""),type:"template",
+          template:{name:"timetable_update",language:{code:"en"},components:[{type:"body",parameters:[
+            {type:"text",text:item.full_name.slice(0,80)},
+            {type:"text",text:String(payload.version_title || "Updated timetable").slice(0,120)},
+            {type:"text",text:String(payload.effective_from || "Immediately").slice(0,40)}
+          ]}]}
+        })
+      });
+      const data=await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(data.error?.message || "WhatsApp provider rejected the message.");
+      await query("UPDATE notification_queue SET status='sent',sent_at=NOW(),provider_message_id=$3,attempts=attempts+1 WHERE id=$1 AND school_id=$2",[item.id,req.user.school_id,data.messages?.[0]?.id || null]);
+      sent++;
+    } catch(error) {
+      await query("UPDATE notification_queue SET status='failed',last_error=$3,attempts=attempts+1 WHERE id=$1 AND school_id=$2",[item.id,req.user.school_id,String(error.message).slice(0,500)]);
+      failed++;
+    }
+  }
+  res.json({processed:pending.rowCount,sent,failed,message:"Only opted-in and verified teacher numbers were processed. Failed items can be reviewed and retried after correcting the cause."});
+}));
+
+app.post("/api/whatsapp/webhook", asyncRoute(async (req, res) => {
+  const signature = req.get("x-hub-signature-256") || "";
+  if (!process.env.WHATSAPP_APP_SECRET || !req.rawBody || !signature.startsWith("sha256=")) return res.sendStatus(401);
+  const expected = crypto.createHmac("sha256",process.env.WHATSAPP_APP_SECRET).update(req.rawBody).digest();
+  let supplied;
+  try { supplied=Buffer.from(signature.slice(7),"hex"); } catch { return res.sendStatus(401); }
+  if (supplied.length!==expected.length || !crypto.timingSafeEqual(supplied,expected)) return res.sendStatus(401);
   res.sendStatus(200);
+  const messages=(req.body?.entry || []).flatMap(entry=>(entry.changes || []).flatMap(change=>change.value?.messages || []));
+  for (const message of messages) {
+    try {
+      const sender=String(message.from || "").replace(/\D/g,"");
+      const text=String(message.text?.body || "").trim().toUpperCase();
+      if (!sender || !["TODAY","MY TIMETABLE","WEEK","HELP"].includes(text)) continue;
+      const teacherResult=await query(
+        `SELECT t.id,t.school_id,t.full_name,s.timezone
+         FROM teachers t JOIN schools s ON s.id=t.school_id
+         WHERE regexp_replace(t.phone_e164,'\\D','','g')=$1
+           AND t.whatsapp_opt_in=TRUE AND t.whatsapp_verified_at IS NOT NULL AND t.is_active=TRUE
+         LIMIT 2`,[sender]
+      );
+      if (teacherResult.rowCount!==1) {
+        await sendWhatsAppMessage(sender,teacherResult.rowCount>1?"Your number is linked to more than one school account. Please contact your school administrator.":"This number is not linked to a verified, opted-in teacher account. Please contact your school administrator.");
+        continue;
+      }
+      const teacher=teacherResult.rows[0];
+      if(text==="HELP") { await sendWhatsAppMessage(sender,"ClassTime commands:\nTODAY — today's lessons\nMY TIMETABLE or WEEK — your weekly timetable"); continue; }
+      const dayResult=await query("SELECT EXTRACT(ISODOW FROM NOW() AT TIME ZONE $1)::int AS day",[teacher.timezone || "Africa/Accra"]);
+      const day=dayResult.rows[0].day;
+      const result=await query(
+        `SELECT e.day_of_week,e.starts_at,e.ends_at,c.display_name AS class_name,su.name AS subject_name
+         FROM timetable_versions v JOIN timetable_entries e ON e.version_id=v.id AND e.school_id=v.school_id
+         JOIN school_classes c ON c.id=e.class_id AND c.school_id=e.school_id
+         JOIN subjects su ON su.id=e.subject_id AND su.school_id=e.school_id
+         WHERE v.school_id=$1 AND v.status='published' AND e.teacher_id=$2
+           AND (v.effective_from IS NULL OR v.effective_from<=CURRENT_DATE)
+           AND (v.effective_to IS NULL OR v.effective_to>=CURRENT_DATE)
+           AND ($3::boolean=FALSE OR e.day_of_week=$4)
+         ORDER BY e.day_of_week,e.starts_at`,
+        [teacher.school_id,teacher.id,text==="TODAY",day]
+      );
+      if(!result.rowCount) { await sendWhatsAppMessage(sender,text==="TODAY"?"You have no lessons listed for today.":"No published timetable is available for your account."); continue; }
+      const dayNames=["","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+      const lines=result.rows.map(row=>`${text==="TODAY"?"":dayNames[row.day_of_week]+" · "}${String(row.starts_at).slice(0,5)}–${String(row.ends_at).slice(0,5)} | ${row.subject_name} | ${row.class_name}`);
+      await sendWhatsAppMessage(sender,`${teacher.full_name} — ${text==="TODAY"?"Today's timetable":"Your weekly timetable"}\n\n${lines.join("\n")}`);
+    } catch(error) { console.error("WhatsApp inbound processing failed:",error.message); }
+  }
 }));
 
 app.use((err, _req, res, _next) => {
