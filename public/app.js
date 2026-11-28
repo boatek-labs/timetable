@@ -27,6 +27,8 @@ function showApp() {
   $("#schoolName").textContent = state.school?.name || "School workspace";
   document.querySelectorAll(".admin-only").forEach(el => el.hidden = state.user.role === "teacher");
   loadDashboard();
+  const requestedView = new URLSearchParams(window.location.search).get("view") || "overview";
+  navigate(requestedView, { pushHistory: false });
 }
 async function loadDashboard() {
   try {
@@ -227,6 +229,13 @@ document.querySelectorAll('[data-action="import"]').forEach(el => el.addEventLis
 $("#logoutBtn").addEventListener("click", signOut);
 $("#refreshTimetable").addEventListener("click", loadTimetable);
 $("#menuToggle").addEventListener("click", () => $("#sidebar").classList.toggle("open"));
+window.addEventListener("popstate", () => {
+  const requestedView = new URLSearchParams(window.location.search).get("view") || "overview";
+  navigate(requestedView, { pushHistory: false });
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") $("#sidebar").classList.remove("open");
+});
 
 (async function init() {
   if (!state.token) return;
