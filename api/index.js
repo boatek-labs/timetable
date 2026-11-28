@@ -294,7 +294,38 @@ app.post("/api/timetable-versions/:versionId/validate", auth(adminRoles), asyncR
   res.json({ valid, report, message: valid ? "Validation passed. The version is ready for administrator approval and publication." : "Resolve all reported issues before publishing." });
 }));
 
+
+app.get("/api/timetable-versions/:versionId/impact", auth(adminRoles), asyncRoute(async (req,res) => {
+  const version=await query("SELECT id,academic_year_id FROM timetable_versions WHERE id=$1 AND school_id=$2",[req.params.versionId,req.user.school_id]);
+  if(!version.rowCount) return res.status(404).json({error:"Timetable version not found."});
+  const previous=await query("SELECT id FROM timetable_versions WHERE school_id=$1 AND academic_year_id=$2 AND status='published' ORDER BY published_at DESC LIMIT 1",[req.user.school_id,version.rows[0].academic_year_id]);
+  const previousId=previous.rows[0]?.id || null;
+  const result=await query(
+    `WITH old_entries AS (SELECT * FROM timetable_entries WHERE school_id=$1 AND version_id=$3),
+      new_entries AS (SELECT * FROM timetable_entries WHERE school_id=$1 AND version_id=$2),
+      changed AS (
+        SELECT o.teacher_id,o.class_id FROM old_entries o WHERE NOT EXISTS(
+          SELECT 1 FROM new_entries n WHERE n.class_id=o.class_id AND n.subject_id=o.subject_id AND n.teacher_id=o.teacher_id
+            AND n.day_of_week=o.day_of_week AND n.period_number=o.period_number AND n.starts_at=o.starts_at AND n.ends_at=o.ends_at)
+        UNION
+        SELECT n.teacher_id,n.class_id FROM new_entries n WHERE $3::uuid IS NULL OR NOT EXISTS(
+          SELECT 1 FROM old_entries o WHERE o.class_id=n.class_id AND o.subject_id=n.subject_id AND o.teacher_id=n.teacher_id
+            AND o.day_of_week=n.day_of_week AND o.period_number=n.period_number AND o.starts_at=n.starts_at AND o.ends_at=n.ends_at)
+      )
+      SELECT COUNT(DISTINCT teacher_id)::int AS affected_teachers,COUNT(DISTINCT class_id)::int AS affected_classes,
+        (SELECT COUNT(*)::int FROM new_entries) AS lessons_in_new_version,
+        (SELECT COUNT(*)::int FROM (
+          SELECT a.id FROM new_entries a JOIN new_entries b ON a.id<b.id AND a.day_of_week=b.day_of_week
+            AND (a.teacher_id=b.teacher_id OR a.class_id=b.class_id) AND a.starts_at<b.ends_at AND a.ends_at>b.starts_at
+        ) clashes) AS clashes
+      FROM changed`,
+    [req.user.school_id,req.params.versionId,previousId]
+  );
+  res.json({previousVersionId:previousId,impact:result.rows[0]});
+}));
+
 app.post("/api/timetable-versions/:versionId/publish", auth(["owner","school_admin"]), asyncRoute(async (req, res) => {
+  if (!pool) return res.status(503).json({error:"Database is not configured."});
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -313,16 +344,36 @@ app.post("/api/timetable-versions/:versionId/publish", auth(["owner","school_adm
       [req.user.school_id,version.id]
     );
     if (clashes.rows[0].count) { await client.query("ROLLBACK"); return res.status(409).json({error:"Timetable conflicts were found. Validate and resolve them before publishing."}); }
+    const previous = await client.query(
+      "SELECT id FROM timetable_versions WHERE school_id=$1 AND academic_year_id=$2 AND status='published' AND id<>$3 ORDER BY published_at DESC LIMIT 1",
+      [req.user.school_id,version.academic_year_id,version.id]
+    );
+    const previousId = previous.rows[0]?.id || null;
     await client.query("UPDATE timetable_versions SET status='archived' WHERE school_id=$1 AND academic_year_id=$2 AND status='published'",[req.user.school_id,version.academic_year_id]);
     await client.query("UPDATE timetable_versions SET status='published',published_by=$3,published_at=NOW() WHERE id=$1 AND school_id=$2",[version.id,req.user.school_id,req.user.id]);
+    // Notify only teachers whose lesson rows differ between the old and new versions.
     await client.query(
-      `INSERT INTO notification_queue(school_id,teacher_id,channel,template_name,payload)
+      `WITH old_entries AS (
+         SELECT * FROM timetable_entries WHERE school_id=$1 AND version_id=$3
+       ), new_entries AS (
+         SELECT * FROM timetable_entries WHERE school_id=$1 AND version_id=$2
+       ), affected AS (
+         SELECT o.teacher_id FROM old_entries o
+         WHERE NOT EXISTS (SELECT 1 FROM new_entries n WHERE n.class_id=o.class_id AND n.subject_id=o.subject_id
+           AND n.teacher_id=o.teacher_id AND n.day_of_week=o.day_of_week AND n.period_number=o.period_number
+           AND n.starts_at=o.starts_at AND n.ends_at=o.ends_at)
+         UNION
+         SELECT n.teacher_id FROM new_entries n
+         WHERE $3::uuid IS NULL OR NOT EXISTS (SELECT 1 FROM old_entries o WHERE o.class_id=n.class_id
+           AND o.subject_id=n.subject_id AND o.teacher_id=n.teacher_id AND o.day_of_week=n.day_of_week
+           AND o.period_number=n.period_number AND o.starts_at=n.starts_at AND o.ends_at=n.ends_at)
+       )
+       INSERT INTO notification_queue(school_id,teacher_id,channel,template_name,payload)
        SELECT DISTINCT $1,t.id,'whatsapp','timetable_update',
-         jsonb_build_object('version_id',$2::text,'version_title',$3,'effective_from',$4::text)
-       FROM timetable_entries e JOIN teachers t ON t.id=e.teacher_id AND t.school_id=e.school_id
-       WHERE e.school_id=$1 AND e.version_id=$2 AND t.whatsapp_opt_in=TRUE
-         AND t.whatsapp_verified_at IS NOT NULL AND t.phone_e164 IS NOT NULL`,
-      [req.user.school_id,version.id,version.title,version.effective_from]
+         jsonb_build_object('version_id',$2::text,'version_title',$4,'effective_from',$5::text)
+       FROM affected a JOIN teachers t ON t.id=a.teacher_id AND t.school_id=$1
+       WHERE t.whatsapp_opt_in=TRUE AND t.whatsapp_verified_at IS NOT NULL AND t.phone_e164 IS NOT NULL`,
+      [req.user.school_id,version.id,previousId,version.title,version.effective_from]
     );
     await client.query(
       "INSERT INTO audit_logs(school_id,actor_user_id,action,entity_type,entity_id,details) VALUES($1,$2,'timetable.published','timetable_version',$3,$4::jsonb)",
@@ -403,7 +454,6 @@ app.post("/api/whatsapp/webhook", asyncRoute(async (req, res) => {
   let supplied;
   try { supplied=Buffer.from(signature.slice(7),"hex"); } catch { return res.sendStatus(401); }
   if (supplied.length!==expected.length || !crypto.timingSafeEqual(supplied,expected)) return res.sendStatus(401);
-  res.sendStatus(200);
   const messages=(req.body?.entry || []).flatMap(entry=>(entry.changes || []).flatMap(change=>change.value?.messages || []));
   for (const message of messages) {
     try {
@@ -443,6 +493,7 @@ app.post("/api/whatsapp/webhook", asyncRoute(async (req, res) => {
       await sendWhatsAppMessage(sender,`${teacher.full_name} — ${text==="TODAY"?"Today's timetable":"Your weekly timetable"}\n\n${lines.join("\n")}`);
     } catch(error) { console.error("WhatsApp inbound processing failed:",error.message); }
   }
+  res.sendStatus(200);
 }));
 
 app.use((err, _req, res, _next) => {
