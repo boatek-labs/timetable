@@ -35,7 +35,7 @@ const upload = multer({
     const allowed = [
       "application/pdf",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "application/vnd.ms-excel"
+      
     ];
     cb(allowed.includes(file.mimetype) ? null : new Error("Only PDF and Excel files are accepted."), allowed.includes(file.mimetype));
   }
@@ -483,6 +483,8 @@ app.post("/api/timetable-versions/:versionId/publish", auth(["owner","school_adm
     if (!found.rowCount) { await client.query("ROLLBACK"); return res.status(404).json({error:"Timetable version not found."}); }
     const version = found.rows[0];
     if (version.status !== "review") { await client.query("ROLLBACK"); return res.status(409).json({error:"Run validation successfully before publishing."}); }
+    const schoolClock=await client.query("SELECT (NOW() AT TIME ZONE timezone)::date::text AS today FROM schools WHERE id=$1",[req.user.school_id]);
+    if(version.effective_from && String(version.effective_from).slice(0,10)>String(schoolClock.rows[0].today).slice(0,10)) { await client.query("ROLLBACK"); return res.status(400).json({error:"This release does not activate future-dated versions automatically. Publish on the effective date to avoid replacing the current timetable early."}); }
     const count = await client.query("SELECT COUNT(*)::int AS count FROM timetable_entries WHERE school_id=$1 AND version_id=$2",[req.user.school_id,version.id]);
     if (!count.rows[0].count) { await client.query("ROLLBACK"); return res.status(400).json({error:"An empty timetable cannot be published."}); }
     const clashes = await client.query(
