@@ -233,3 +233,8 @@ ALTER TABLE timetable_entries DROP CONSTRAINT IF EXISTS no_class_overlap;
 ALTER TABLE timetable_entries ADD CONSTRAINT no_class_overlap
   EXCLUDE USING gist (version_id WITH =, class_id WITH =, day_of_week WITH =,
     (tsrange((DATE '2000-01-01' + starts_at), (DATE '2000-01-01' + ends_at), '[)')) WITH &&);
+
+CREATE INDEX IF NOT EXISTS idx_classes_year ON school_classes(school_id, academic_year_id, level);
+CREATE INDEX IF NOT EXISTS idx_assignments_year ON teacher_assignments(school_id, academic_year_id, class_id, subject_id);
+CREATE INDEX IF NOT EXISTS idx_versions_status ON timetable_versions(school_id, status, effective_from);
+CREATE INDEX IF NOT EXISTS idx_notifications_pending ON notification_queue(school_id, status, scheduled_at);

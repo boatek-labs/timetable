@@ -52,3 +52,6 @@ The project includes a Vercel serverless entry point. Configure environment vari
 - Require explicit teacher consent before sending WhatsApp messages.
 - Restrict admin actions to school-scoped roles and retain audit history.
 - Do not publish an import until all blocking validation errors are resolved.
+
+
+Operational setup, first-school bootstrap, teacher onboarding, academic progression, WhatsApp linking and production checklist: see [docs/OPERATIONS.md](docs/OPERATIONS.md).
