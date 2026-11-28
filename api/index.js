@@ -463,7 +463,7 @@ app.post("/api/whatsapp/webhook", asyncRoute(async (req, res) => {
       const teacherResult=await query(
         `SELECT t.id,t.school_id,t.full_name,s.timezone
          FROM teachers t JOIN schools s ON s.id=t.school_id
-         WHERE regexp_replace(t.phone_e164,'\\D','','g')=$1
+         WHERE replace(t.phone_e164,'+','')=$1
            AND t.whatsapp_opt_in=TRUE AND t.whatsapp_verified_at IS NOT NULL AND t.is_active=TRUE
          LIMIT 2`,[sender]
       );
