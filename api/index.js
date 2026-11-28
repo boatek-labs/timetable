@@ -113,21 +113,27 @@ app.get("/api/dashboard", auth(), asyncRoute(async (req, res) => {
 }));
 
 app.get("/api/timetables/current", auth(), asyncRoute(async (req, res) => {
+  let teacherId = null;
+  if (req.user.role === "teacher") {
+    const profile = await query("SELECT id FROM teachers WHERE school_id=$1 AND user_id=$2 AND is_active=TRUE", [req.user.school_id, req.user.id]);
+    if (!profile.rowCount) return res.status(403).json({ error: "Your teacher profile has not been linked. Contact the school administrator." });
+    teacherId = profile.rows[0].id;
+  }
   const { rows } = await query(
     `SELECT e.id, e.day_of_week, e.period_number, e.starts_at, e.ends_at, e.room,
       c.display_name AS class_name, s.name AS subject_name, t.full_name AS teacher_name,
       v.id AS version_id, v.title AS version_title, v.effective_from
-     FROM timetable_versions v
+     FROM timetable_versions v JOIN schools sc ON sc.id=v.school_id
      JOIN timetable_entries e ON e.version_id=v.id AND e.school_id=v.school_id
      JOIN school_classes c ON c.id=e.class_id AND c.school_id=e.school_id
      JOIN subjects s ON s.id=e.subject_id AND s.school_id=e.school_id
      JOIN teachers t ON t.id=e.teacher_id AND t.school_id=e.school_id
      WHERE v.school_id=$1 AND v.status='published'
-       AND (v.effective_from IS NULL OR v.effective_from <= CURRENT_DATE)
-       AND (v.effective_to IS NULL OR v.effective_to >= CURRENT_DATE)
+       AND (v.effective_from IS NULL OR v.effective_from <= (NOW() AT TIME ZONE sc.timezone)::date)
+       AND (v.effective_to IS NULL OR v.effective_to >= (NOW() AT TIME ZONE sc.timezone)::date)
        AND ($2::uuid IS NULL OR e.teacher_id=$2)
      ORDER BY e.day_of_week,e.period_number`,
-    [req.user.school_id, req.user.role === "teacher" ? (await query("SELECT id FROM teachers WHERE school_id=$1 AND user_id=$2", [req.user.school_id, req.user.id])).rows[0]?.id || null : null]
+    [req.user.school_id, teacherId]
   );
   res.json({ entries: rows });
 }));
@@ -181,10 +187,10 @@ app.post("/api/setup/bootstrap", asyncRoute(async (req, res) => {
   if (!input.success) return res.status(400).json({ error: "Provide valid school and owner details. Owner password must be at least 12 characters." });
   if (!pool) return res.status(503).json({error:"Database is not configured."});
   if (!process.env.BOOTSTRAP_SECRET || input.data.secret !== process.env.BOOTSTRAP_SECRET) return res.status(403).json({ error: "Bootstrap authorization failed." });
-  if (!pool) return res.status(503).json({error:"Database is not configured."});
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query("LOCK TABLE schools IN EXCLUSIVE MODE");
     const existing = await client.query("SELECT 1 FROM schools LIMIT 1");
     if (existing.rowCount) { await client.query("ROLLBACK"); return res.status(409).json({ error: "Initial setup has already been completed." }); }
     const school = await client.query(
