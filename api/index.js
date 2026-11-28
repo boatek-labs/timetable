@@ -351,6 +351,16 @@ app.post("/api/academic-years/:yearId/promote-classes", auth(["owner","school_ad
   finally { client.release(); }
 }));
 
+app.get("/api/audit-logs", auth(adminRoles), asyncRoute(async (req,res) => {
+  const limit=Math.min(Math.max(Number.parseInt(req.query.limit,10)||50,1),100);
+  const {rows}=await query(
+    `SELECT l.id,l.action,l.entity_type,l.entity_id,l.details,l.created_at,u.full_name AS actor_name
+     FROM audit_logs l LEFT JOIN users u ON u.id=l.actor_user_id AND u.school_id=l.school_id
+     WHERE l.school_id=$1 ORDER BY l.created_at DESC,l.id DESC LIMIT $2`,
+    [req.user.school_id,limit]);
+  res.json({logs:rows});
+}));
+
 app.get("/api/timetable-versions", auth(adminRoles), asyncRoute(async (req, res) => {
   const { rows } = await query(
     `SELECT v.id,v.version_number,v.title,v.status,v.effective_from,v.effective_to,v.created_at,
@@ -423,6 +433,70 @@ app.post("/api/timetable-versions/:versionId/entries", auth(adminRoles), asyncRo
   );
   await query("UPDATE timetable_versions SET status='draft' WHERE id=$1 AND school_id=$2",[req.params.versionId,req.user.school_id]);
   res.status(201).json({ entry_id: result.rows[0].id });
+}));
+
+// Read and maintain lessons while a timetable version is still a draft or under review.
+app.get("/api/timetable-versions/:versionId/entries", auth(adminRoles), asyncRoute(async (req,res) => {
+  const version = await query("SELECT id,status FROM timetable_versions WHERE id=$1 AND school_id=$2",[req.params.versionId,req.user.school_id]);
+  if (!version.rowCount) return res.status(404).json({error:"Timetable version not found."});
+  const {rows}=await query(
+    `SELECT e.id,e.class_id,e.subject_id,e.teacher_id,e.day_of_week,e.period_number,
+      to_char(e.starts_at,'HH24:MI') AS starts_at,to_char(e.ends_at,'HH24:MI') AS ends_at,e.room,
+      c.display_name AS class_name,s.name AS subject_name,t.full_name AS teacher_name
+     FROM timetable_entries e
+     JOIN school_classes c ON c.id=e.class_id AND c.school_id=e.school_id
+     JOIN subjects s ON s.id=e.subject_id AND s.school_id=e.school_id
+     JOIN teachers t ON t.id=e.teacher_id AND t.school_id=e.school_id
+     WHERE e.school_id=$1 AND e.version_id=$2
+     ORDER BY e.day_of_week,e.starts_at,c.display_name`,
+    [req.user.school_id,req.params.versionId]);
+  res.json({entries:rows,version:version.rows[0]});
+}));
+
+app.put("/api/timetable-versions/:versionId/entries/:entryId", auth(adminRoles), asyncRoute(async (req,res) => {
+  const input=z.object({
+    class_id:z.string().uuid(),subject_id:z.string().uuid(),teacher_id:z.string().uuid(),
+    day_of_week:z.number().int().min(1).max(6),period_number:z.number().int().min(1).max(12),
+    starts_at:z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$/),
+    ends_at:z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$/),
+    room:z.string().max(80).optional().nullable()
+  }).safeParse(req.body);
+  if(!input.success) return res.status(400).json({error:"Invalid lesson details."});
+  if(timeToSeconds(input.data.ends_at)<=timeToSeconds(input.data.starts_at)) return res.status(400).json({error:"Lesson end time must be after its start time."});
+  const version=await query("SELECT id,academic_year_id,status,effective_from FROM timetable_versions WHERE id=$1 AND school_id=$2",[req.params.versionId,req.user.school_id]);
+  if(!version.rowCount) return res.status(404).json({error:"Timetable version not found."});
+  if(!["draft","review"].includes(version.rows[0].status)) return res.status(409).json({error:"Only draft or review versions can be edited."});
+  const existing=await query("SELECT id FROM timetable_entries WHERE id=$1 AND version_id=$2 AND school_id=$3",[req.params.entryId,req.params.versionId,req.user.school_id]);
+  if(!existing.rowCount) return res.status(404).json({error:"Lesson not found in this version."});
+  const assignment=await query(
+    `SELECT 1 FROM teacher_assignments WHERE school_id=$1 AND academic_year_id=$2 AND class_id=$3 AND subject_id=$4 AND teacher_id=$5
+      AND (effective_from IS NULL OR effective_from<=COALESCE($6::date,CURRENT_DATE))
+      AND (effective_to IS NULL OR effective_to>=COALESCE($6::date,CURRENT_DATE)) LIMIT 1`,
+    [req.user.school_id,version.rows[0].academic_year_id,input.data.class_id,input.data.subject_id,input.data.teacher_id,version.rows[0].effective_from]);
+  if(!assignment.rowCount) return res.status(400).json({error:"This teacher is not assigned to this subject and class for the selected academic year."});
+  const clash=await query(
+    `SELECT id FROM timetable_entries WHERE school_id=$1 AND version_id=$2 AND id<>$3 AND day_of_week=$4
+      AND (teacher_id=$5 OR class_id=$6) AND starts_at<$8::time AND ends_at>$7::time LIMIT 1`,
+    [req.user.school_id,req.params.versionId,req.params.entryId,input.data.day_of_week,input.data.teacher_id,input.data.class_id,input.data.starts_at,input.data.ends_at]);
+  if(clash.rowCount) return res.status(409).json({error:"This lesson overlaps another lesson for the same teacher or class."});
+  await query(
+    `UPDATE timetable_entries SET class_id=$1,subject_id=$2,teacher_id=$3,day_of_week=$4,period_number=$5,starts_at=$6,ends_at=$7,room=$8
+     WHERE id=$9 AND version_id=$10 AND school_id=$11`,
+    [input.data.class_id,input.data.subject_id,input.data.teacher_id,input.data.day_of_week,input.data.period_number,input.data.starts_at,input.data.ends_at,input.data.room||null,req.params.entryId,req.params.versionId,req.user.school_id]);
+  await query("UPDATE timetable_versions SET status='draft' WHERE id=$1 AND school_id=$2",[req.params.versionId,req.user.school_id]);
+  await query("INSERT INTO audit_logs(school_id,actor_user_id,action,entity_type,entity_id) VALUES($1,$2,'timetable.lesson.updated','timetable_entry',$3)",[req.user.school_id,req.user.id,req.params.entryId]);
+  res.json({message:"Lesson updated."});
+}));
+
+app.delete("/api/timetable-versions/:versionId/entries/:entryId", auth(adminRoles), asyncRoute(async (req,res) => {
+  const version=await query("SELECT status FROM timetable_versions WHERE id=$1 AND school_id=$2",[req.params.versionId,req.user.school_id]);
+  if(!version.rowCount) return res.status(404).json({error:"Timetable version not found."});
+  if(!["draft","review"].includes(version.rows[0].status)) return res.status(409).json({error:"Published timetable lessons cannot be deleted. Create a new version first."});
+  const result=await query("DELETE FROM timetable_entries WHERE id=$1 AND version_id=$2 AND school_id=$3 RETURNING id",[req.params.entryId,req.params.versionId,req.user.school_id]);
+  if(!result.rowCount) return res.status(404).json({error:"Lesson not found in this version."});
+  await query("UPDATE timetable_versions SET status='draft' WHERE id=$1 AND school_id=$2",[req.params.versionId,req.user.school_id]);
+  await query("INSERT INTO audit_logs(school_id,actor_user_id,action,entity_type,entity_id) VALUES($1,$2,'timetable.lesson.deleted','timetable_entry',$3)",[req.user.school_id,req.user.id,req.params.entryId]);
+  res.json({message:"Lesson deleted."});
 }));
 
 app.post("/api/timetable-versions/:versionId/validate", auth(adminRoles), asyncRoute(async (req, res) => {
