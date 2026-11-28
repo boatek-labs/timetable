@@ -415,6 +415,7 @@ app.post("/api/timetable-versions/:versionId/entries", auth(adminRoles), asyncRo
      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
     [req.user.school_id,req.params.versionId,input.data.class_id,input.data.subject_id,input.data.teacher_id,input.data.day_of_week,input.data.period_number,input.data.starts_at,input.data.ends_at,input.data.room || null]
   );
+  await query("UPDATE timetable_versions SET status='draft' WHERE id=$1 AND school_id=$2",[req.params.versionId,req.user.school_id]);
   res.status(201).json({ entry_id: result.rows[0].id });
 }));
 
@@ -493,6 +494,8 @@ app.post("/api/timetable-versions/:versionId/publish", auth(["owner","school_adm
       [req.user.school_id,version.id]
     );
     if (clashes.rows[0].count) { await client.query("ROLLBACK"); return res.status(409).json({error:"Timetable conflicts were found. Validate and resolve them before publishing."}); }
+    const invalidAssignments=await client.query("SELECT COUNT(*)::int AS count FROM timetable_entries e WHERE e.school_id=$1 AND e.version_id=$2 AND NOT EXISTS (SELECT 1 FROM teacher_assignments a WHERE a.school_id=e.school_id AND a.academic_year_id=$3 AND a.class_id=e.class_id AND a.subject_id=e.subject_id AND a.teacher_id=e.teacher_id AND (a.effective_from IS NULL OR a.effective_from<=COALESCE($4::date,CURRENT_DATE)) AND (a.effective_to IS NULL OR a.effective_to>=COALESCE($4::date,CURRENT_DATE)))",[req.user.school_id,version.id,version.academic_year_id,version.effective_from]);
+    if(invalidAssignments.rows[0].count) { await client.query("ROLLBACK"); return res.status(409).json({error:"Teacher assignments changed after validation. Validate the timetable again before publishing."}); }
     const previous = await client.query(
       "SELECT id FROM timetable_versions WHERE school_id=$1 AND academic_year_id=$2 AND status='published' AND id<>$3 ORDER BY published_at DESC LIMIT 1",
       [req.user.school_id,version.academic_year_id,version.id]
