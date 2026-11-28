@@ -42,6 +42,7 @@ const upload = multer({
 });
 
 const asyncRoute = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const timeToSeconds = value => { const [h,m,s="0"]=value.split(":").map(Number); return h*3600+m*60+s; };
 const query = async (text, values = []) => {
   if (!pool) throw Object.assign(new Error("DATABASE_URL is not configured."), { status: 503 });
   return pool.query(text, values);
@@ -178,7 +179,9 @@ const bootstrapSchema = z.object({
 app.post("/api/setup/bootstrap", asyncRoute(async (req, res) => {
   const input = bootstrapSchema.safeParse(req.body);
   if (!input.success) return res.status(400).json({ error: "Provide valid school and owner details. Owner password must be at least 12 characters." });
+  if (!pool) return res.status(503).json({error:"Database is not configured."});
   if (!process.env.BOOTSTRAP_SECRET || input.data.secret !== process.env.BOOTSTRAP_SECRET) return res.status(403).json({ error: "Bootstrap authorization failed." });
+  if (!pool) return res.status(503).json({error:"Database is not configured."});
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -217,7 +220,8 @@ app.post("/api/teachers", auth(["owner","school_admin"]), asyncRoute(async (req,
     whatsapp_opt_in:z.boolean().default(false)
   }).safeParse(req.body);
   if(!input.success) return res.status(400).json({error:"Provide a name, valid email, 12+ character initial password and optional E.164 phone number."});
-  const client=await pool.connect();
+  if (!pool) return res.status(503).json({error:"Database is not configured."});
+  const client = await pool.connect();
   try {
     await client.query("BEGIN");
     const hash=await bcrypt.hash(input.data.initial_password,12);
@@ -242,7 +246,8 @@ app.get("/api/academic-years", auth(), asyncRoute(async (req,res) => {
 app.post("/api/academic-years", auth(["owner","school_admin"]), asyncRoute(async (req,res) => {
   const input=z.object({label:z.string().min(4).max(40),starts_on:z.string().date(),ends_on:z.string().date(),status:z.enum(["planning","active"]).default("planning")}).safeParse(req.body);
   if(!input.success || input.data.ends_on<=input.data.starts_on) return res.status(400).json({error:"Enter a valid academic-year label and date range."});
-  const client=await pool.connect();
+  if (!pool) return res.status(503).json({error:"Database is not configured."});
+  const client = await pool.connect();
   try {
     await client.query("BEGIN");
     if(input.data.status==="active") await client.query("UPDATE academic_years SET status='completed' WHERE school_id=$1 AND status='active'",[req.user.school_id]);
@@ -387,7 +392,7 @@ app.post("/api/timetable-versions/:versionId/entries", auth(adminRoles), asyncRo
     room:z.string().max(80).optional().nullable()
   }).safeParse(req.body);
   if (!input.success) return res.status(400).json({ error: "Invalid lesson details." });
-  if (input.data.ends_at <= input.data.starts_at) return res.status(400).json({ error: "Lesson end time must be after its start time." });
+  if (timeToSeconds(input.data.ends_at) <= timeToSeconds(input.data.starts_at)) return res.status(400).json({ error: "Lesson end time must be after its start time." });
   const version = await query("SELECT id,academic_year_id,status FROM timetable_versions WHERE id=$1 AND school_id=$2", [req.params.versionId,req.user.school_id]);
   if (!version.rowCount) return res.status(404).json({ error: "Timetable version not found." });
   if (!["draft","review"].includes(version.rows[0].status)) return res.status(409).json({ error: "Only draft or review versions can be edited." });
@@ -469,6 +474,7 @@ app.get("/api/timetable-versions/:versionId/impact", auth(adminRoles), asyncRout
 }));
 
 app.post("/api/timetable-versions/:versionId/publish", auth(["owner","school_admin"]), asyncRoute(async (req, res) => {
+  if (!pool) return res.status(503).json({error:"Database is not configured."});
   if (!pool) return res.status(503).json({error:"Database is not configured."});
   const client = await pool.connect();
   try {
@@ -603,9 +609,9 @@ app.post("/api/whatsapp/webhook", asyncRoute(async (req, res) => {
     try {
       const sender=String(message.from || "").replace(/\D/g,"");
       const text=String(message.text?.body || "").trim().toUpperCase();
-      if (!sender || !["TODAY","MY TIMETABLE","WEEK","HELP"].includes(text)) continue;
+      if (!sender || !["TODAY","MY TIMETABLE","WEEK","HELP","LINK"].includes(text)) continue;
       const teacherResult=await query(
-        `SELECT t.id,t.school_id,t.full_name,s.timezone
+        `SELECT t.id,t.school_id,t.full_name,t.whatsapp_verified_at,s.timezone
          FROM teachers t JOIN schools s ON s.id=t.school_id
          WHERE replace(t.phone_e164,'+','')=$1
            AND t.whatsapp_opt_in=TRUE AND t.whatsapp_verified_at IS NOT NULL AND t.is_active=TRUE
@@ -616,6 +622,10 @@ app.post("/api/whatsapp/webhook", asyncRoute(async (req, res) => {
         continue;
       }
       const teacher=teacherResult.rows[0];
+      if(!teacher.whatsapp_verified_at) {
+        await query("UPDATE teachers SET whatsapp_verified_at=NOW() WHERE id=$1 AND school_id=$2 AND whatsapp_opt_in=TRUE",[teacher.id,teacher.school_id]);
+        if(text==="LINK") { await sendWhatsAppMessage(sender,"Your WhatsApp number is now linked to your ClassTime teacher account. Send TODAY or MY TIMETABLE whenever you need your schedule."); continue; }
+      } else if(text==="LINK") { await sendWhatsAppMessage(sender,"Your WhatsApp number is already linked to your ClassTime account."); continue; }
       if(text==="HELP") { await sendWhatsAppMessage(sender,"ClassTime commands:\nTODAY — today's lessons\nMY TIMETABLE or WEEK — your weekly timetable"); continue; }
       const dayResult=await query("SELECT EXTRACT(ISODOW FROM NOW() AT TIME ZONE $1)::int AS day",[teacher.timezone || "Africa/Accra"]);
       const day=dayResult.rows[0].day;
