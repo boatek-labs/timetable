@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <meta name="description" content="ClassTime — school timetable management and teacher distribution.">
+  <title>ClassTime — Timetable Management</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="#"><span class="brand-mark">C</span><span>classtime<small>School scheduling</small></span></a>
+      <div class="school-switch"><span class="school-icon">TS</span><span><b id="schoolName">Your school</b><small>School workspace</small></span><span class="chevron">⌄</span></div>
+      <p class="nav-label">WORKSPACE</p>
+      <nav class="nav">
+        <button class="nav-item active" data-view="overview"><span>◫</span> Overview</button>
+        <button class="nav-item" data-view="timetable"><span>▦</span> Timetables</button>
+        <button class="nav-item admin-only" data-view="imports"><span>⇧</span> Import timetable</button>
+        <button class="nav-item admin-only" data-view="classes"><span>▤</span> Classes & programmes</button>
+        <button class="nav-item admin-only" data-view="teachers"><span>♙</span> Teachers</button>
+        <button class="nav-item admin-only" data-view="academic"><span>◷</span> Academic years</button>
+        <button class="nav-item admin-only" data-view="distribution"><span>⌁</span> WhatsApp distribution</button>
+        <button class="nav-item admin-only" data-view="history"><span>↺</span> Versions & history</button>
+      </nav>
+      <div class="sidebar-bottom"><div class="help-card"><b>Need a hand?</b><p>Timetable setup and imports guide.</p><a href="mailto:support@classtime.app">Contact support ↗</a></div><button id="logoutBtn" class="logout">↪ <span>Sign out</span></button></div>
+    </aside>
+    <main class="main">
+      <header class="topbar"><button class="menu-toggle" id="menuToggle" aria-label="Open menu">☰</button><div class="breadcrumbs">Workspace <span>/</span> <b id="breadcrumb">Overview</b></div><div class="top-actions"><span class="status-dot"></span><span class="status-text">Workspace ready</span><div class="avatar" id="avatar">CT</div></div></header>
+      <section class="content">
+        <section id="loginView" class="login-wrap">
+          <div class="login-intro"><div class="eyebrow">SCHOOL TIMETABLE MANAGEMENT</div><h1>Every class.<br><em>Every teacher.</em><br>In sync.</h1><p>One trusted place to manage school timetables, coordinate changes and keep teachers informed.</p><div class="login-points"><span>✓ Version-controlled schedules</span><span>✓ Teacher-specific timetables</span><span>✓ WhatsApp-ready updates</span></div></div>
+          <form id="loginForm" class="login-card"><div class="card-kicker">WELCOME BACK</div><h2>Sign in to ClassTime</h2><p>Use the account provided by your school administrator.</p><label>School workspace<input name="school_slug" placeholder="e.g. tarkwa-senior-high-school" required></label><label>Email address<input name="email" type="email" placeholder="name@school.edu" required></label><label>Password<input name="password" type="password" minlength="8" placeholder="Enter your password" required></label><button class="primary-btn" type="submit">Sign in <span>→</span></button><p class="form-message" id="loginMessage" role="status"></p><small class="login-foot">Accounts are created by authorised school administrators.</small></form>
+        </section>
+        <section id="appView" hidden>
+          <div class="page-heading"><div><div class="eyebrow" id="dateLabel">SCHOOL WORKSPACE</div><h1 id="pageTitle">Good day.</h1><p id="pageSubtitle">Here is what's happening with your timetable.</p></div><button class="secondary-btn admin-only" data-action="import">＋ Import timetable</button></div>
+          <div id="overviewPanel">
+            <div class="stats-grid"><article class="stat-card"><span>Active academic year</span><strong id="yearStat">—</strong><small>Current school session</small></article><article class="stat-card"><span>Teachers</span><strong id="teacherStat">—</strong><small>Active staff records</small></article><article class="stat-card"><span>Classes</span><strong id="classStat">—</strong><small>Across all programmes</small></article><article class="stat-card"><span>Published versions</span><strong id="versionStat">—</strong><small>Approved schedules</small></article></div>
+            <div class="panel-grid"><article class="panel"><div class="panel-head"><div><h3>Timetable workflow</h3><p>Keep every change reviewed and traceable.</p></div><span class="pill">GUIDED</span></div><div class="workflow"><div><span class="step done">1</span><section><b>Upload the school timetable</b><small>Import an Excel or PDF file.</small></section></div><div><span class="step">2</span><section><b>Review and validate</b><small>Map staff, subjects, classes and periods.</small></section></div><div><span class="step">3</span><section><b>Publish a new version</b><small>Check clashes and affected teachers first.</small></section></div><div><span class="step">4</span><section><b>Distribute updates</b><small>Notify opted-in teachers through WhatsApp.</small></section></div></div></article><article class="panel panel-muted"><div class="panel-head"><div><h3>Built for the school year</h3><p>Carry the structure forward, not outdated assignments.</p></div></div><div class="feature-list"><div><span>↗</span><section><b>Academic progression</b><small>Promote cohorts and reassign teachers for the new year.</small></section></div><div><span>◷</span><section><b>Whole-school changes</b><small>Compare versions and see the impact before publishing.</small></section></div><div><span>⌁</span><section><b>Teacher notifications</b><small>Send relevant changes, not duplicate messages.</small></section></div></div></article></div>
+          </div>
+          <div id="timetablePanel" class="panel" hidden><div class="panel-head"><div><h3>Current timetable</h3><p>Published lessons for your account.</p></div><button class="secondary-btn" id="refreshTimetable">Refresh</button></div><div id="timetableContent" class="empty-state">Loading timetable…</div></div>
+          <div id="importsPanel" class="panel" hidden><div class="panel-head"><div><h3>Import a school timetable</h3><p>Upload PDF or Excel. Imports are previews only until reviewed and published.</p></div></div><form id="importForm" class="upload-box"><div class="upload-symbol">⇧</div><b>Choose timetable file</b><p>PDF or Excel workbook · Maximum 15 MB</p><input type="file" name="timetable" accept=".pdf,.xlsx,.xls,application/pdf" required><button class="primary-btn" type="submit">Extract timetable <span>→</span></button></form><pre id="importResult" class="import-result" hidden></pre></div>
+          <div id="genericPanel" class="panel" hidden><div class="panel-head"><div><h3 id="genericTitle">Workspace</h3><p id="genericDescription">This area is being prepared.</p></div></div><div class="empty-state">This management area will connect to the school data and timetable workflows as the next modules are implemented.</div></div>
+        </section>
+      </section>
+    </main>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
