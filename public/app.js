@@ -125,6 +125,33 @@ function formField(label,name,type="text",required=true,placeholder="") {
 function selectField(label,name,items,required=true,labelKey="name") {
   return `<label class="field">${label}<select name="${name}" ${required?"required":""}><option value="">Choose…</option>${optionList(items,labelKey)}</select></label>`;
 }
+async function openLessonEditor(versionId) {
+  const panel=$("#genericPanel");
+  panel.innerHTML='<div class="panel-head"><div><h3>Loading lessons…</h3><p>Fetching this draft timetable.</p></div></div>';
+  try {
+    const [{entries,version},{classes},{subjects},{teachers}]=await Promise.all([
+      api(`/api/timetable-versions/${versionId}/entries`),api("/api/classes"),api("/api/subjects"),api("/api/teachers")
+    ]);
+    const days=["","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+    const select=(name,items,labelKey,selected)=>`<select name="${name}" required>${items.map(item=>`<option value="${escapeHtml(item.id)}" ${item.id===selected?"selected":""}>${escapeHtml(item[labelKey])}</option>`).join("")}</select>`;
+    panel.innerHTML=`<div class="panel-head"><div><h3>Lesson editor</h3><p>${escapeHtml(version.status)} · Edit or remove lessons in this version. Published versions are read-only.</p></div><button class="secondary-btn" data-action="back-history">Back to versions</button></div>
+      <div class="lesson-editor-list">${entries.length?entries.map(entry=>`<article class="lesson-editor-row">
+        <div class="lesson-summary"><div><b>${days[entry.day_of_week]} · Period ${entry.period_number}</b><small>${escapeHtml(entry.starts_at)}–${escapeHtml(entry.ends_at)} · ${escapeHtml(entry.class_name)} · ${escapeHtml(entry.subject_name)} · ${escapeHtml(entry.teacher_name)} ${entry.room?"· "+escapeHtml(entry.room):""}</small></div>
+        <div class="version-actions">${["draft","review"].includes(version.status)?`<button class="secondary-btn" data-action="edit-lesson" data-id="${entry.id}">Edit</button><button class="secondary-btn danger-btn" data-action="delete-lesson" data-id="${entry.id}">Delete</button>`:"<span class='hint'>Read only</span>"}</div></div>
+        <form class="lesson-edit-form" data-form="editLesson" data-entry-id="${entry.id}" hidden>
+          <div class="form-grid">${select("class_id",classes,"display_name",entry.class_id)}${select("subject_id",subjects,"name",entry.subject_id)}${select("teacher_id",teachers,"full_name",entry.teacher_id)}
+          <label class="field">Day<select name="day_of_week">${days.slice(1).map((day,index)=>`<option value="${index+1}" ${entry.day_of_week===index+1?"selected":""}>${day}</option>`).join("")}</select></label>
+          <label class="field">Period<input name="period_number" type="number" min="1" max="12" value="${entry.period_number}" required></label>
+          <label class="field">Starts at<input name="starts_at" type="time" value="${entry.starts_at}" required></label>
+          <label class="field">Ends at<input name="ends_at" type="time" value="${entry.ends_at}" required></label>
+          <label class="field">Room<input name="room" value="${escapeHtml(entry.room||"")}" maxlength="80"></label></div>
+          <button class="primary-btn">Save lesson</button> <button type="button" class="secondary-btn" data-action="cancel-edit">Cancel</button>
+        </form></article>`).join(""):'<div class="empty-state">No lessons in this version yet. Add lessons from Versions & history.</div>'}</div>
+      <div class="editor-footer"><button class="secondary-btn" data-action="back-history">Back to versions</button></div>`;
+    state.editingVersionId=versionId;
+  } catch(error){panel.innerHTML=`<div class="empty-state">${escapeHtml(error.message)}</div>`;}
+}
+
 async function renderManagement(view) {
   const panel=$("#genericPanel");
   panel.innerHTML='<div class="panel-head"><div><h3>Loading workspace…</h3><p>Fetching your school records.</p></div></div>';
@@ -162,7 +189,7 @@ async function renderManagement(view) {
       panel.innerHTML=`<div class="panel-head"><div><h3>Timetable versions</h3><p>Create drafts, validate clashes, review change impact and publish approved versions.</p></div></div>
         <form class="management-form" data-form="version"><div class="form-grid">${selectField("Academic year","academic_year_id",years,true,"label")}${formField("Version title","title","text",true,"Term 1 master timetable")}${formField("Effective from","effective_from","date",false)}${formField("Effective to","effective_to","date",false)}</div><button class="primary-btn">Create draft version <span>→</span></button></form>
         <form class="management-form" data-form="entry"><div class="section-title"><h3>Add a lesson to a draft</h3><span>Assignments required</span></div><div class="form-grid">${selectField("Timetable version","version_id",versions,true,"title")}${selectField("Class","class_id",classes,true,"display_name")}${selectField("Subject","subject_id",subjects)}${selectField("Teacher","teacher_id",teachers,true,"full_name")}<label class="field">Day<select name="day_of_week"><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option></select></label><label class="field">Period number<input name="period_number" type="number" min="1" max="12" required></label>${formField("Starts at","starts_at","time")}${formField("Ends at","ends_at","time")}${formField("Room / venue","room","text",false)}</div><p class="hint">Create the teacher-subject-class assignment under Classes & programmes before adding its lesson.</p><button class="secondary-btn">Add lesson</button></form><div class="section-title"><h3>Version history</h3><span>${versions.length} versions</span></div>
-        ${versions.length?versions.map(v=>`<div class="version-row"><div><b>${escapeHtml(v.title)}</b><small>Version ${v.version_number} · ${escapeHtml(v.academic_year)} · ${v.lesson_count} lessons · ${escapeHtml(v.status)}</small></div><div class="version-actions"><button class="secondary-btn" data-action="validate" data-id="${v.id}">Validate</button><button class="secondary-btn" data-action="impact" data-id="${v.id}">Impact</button>${["owner","school_admin"].includes(state.user.role)&&v.status==="review"?`<button class="primary-btn" data-action="publish" data-id="${v.id}">Publish</button>`:""}</div></div>`).join(""):'<div class="empty-state">No timetable versions yet.</div>'}
+        ${versions.length?versions.map(v=>`<div class="version-row"><div><b>${escapeHtml(v.title)}</b><small>Version ${v.version_number} · ${escapeHtml(v.academic_year)} · ${v.lesson_count} lessons · ${escapeHtml(v.status)}</small></div><div class="version-actions"><button class="secondary-btn" data-action="manage-lessons" data-id="${v.id}">Manage lessons</button><button class="secondary-btn" data-action="validate" data-id="${v.id}">Validate</button><button class="secondary-btn" data-action="impact" data-id="${v.id}">Impact</button>${["owner","school_admin"].includes(state.user.role)&&v.status==="review"?`<button class="primary-btn" data-action="publish" data-id="${v.id}">Publish</button>`:""}</div></div>`).join(""):'<div class="empty-state">No timetable versions yet.</div>'}
         <div id="versionResult" class="result-box" hidden></div>`;
     }
   } catch(error) { panel.innerHTML=`<div class="empty-state">${escapeHtml(error.message)}</div>`; }
@@ -171,6 +198,15 @@ $("#genericPanel").addEventListener("submit",async event=>{
   const form=event.target.closest("form[data-form]"); if(!form)return; event.preventDefault();
   const button=form.querySelector("button"); button.disabled=true;
   const data=Object.fromEntries(new FormData(form)); const kind=form.dataset.form;
+  if(kind==="editLesson"){
+    try {
+      data.day_of_week=Number(data.day_of_week);data.period_number=Number(data.period_number);data.room=data.room||null;
+      await api(`/api/timetable-versions/${state.editingVersionId}/entries/${form.dataset.entryId}`,{method:"PUT",body:JSON.stringify(data)});
+      toast("Lesson updated.");openLessonEditor(state.editingVersionId);
+    } catch(error){toast(error.message);}
+    finally{button.disabled=false;}
+    return;
+  }
   if(kind==="teacher") { data.whatsapp_opt_in=form.querySelector('[name="whatsapp_opt_in"]').checked; data.phone_e164=data.phone_e164||null; data.staff_code=data.staff_code||null; }
   if(kind==="programme"||kind==="subject") { if(!data.code)data.code=null; }
   if(kind==="class" && !data.programme_id)data.programme_id=null;
@@ -196,6 +232,15 @@ $("#genericPanel").addEventListener("click",async event=>{
     if(button.dataset.action==="dispatch"){
       button.disabled=true;const result=await api("/api/whatsapp/dispatch",{method:"POST",body:"{}"});
       $("#dispatchResult").textContent=`Processed ${result.processed}: ${result.sent} sent, ${result.failed} failed.`;return;
+    }
+    if(button.dataset.action==="back-history"){renderManagement("history");return;}
+    if(button.dataset.action==="manage-lessons"){openLessonEditor(button.dataset.id);return;}
+    if(button.dataset.action==="edit-lesson"){const form=button.closest(".lesson-editor-row").querySelector(".lesson-edit-form");form.hidden=false;return;}
+    if(button.dataset.action==="cancel-edit"){button.closest(".lesson-edit-form").hidden=true;return;}
+    if(button.dataset.action==="delete-lesson"){
+      if(!window.confirm("Delete this lesson from the draft timetable?"))return;
+      await api(`/api/timetable-versions/${state.editingVersionId}/entries/${button.dataset.id}`,{method:"DELETE"});
+      toast("Lesson deleted.");openLessonEditor(state.editingVersionId);return;
     }
     const id=button.dataset.id;const box=$("#versionResult");box.hidden=false;box.textContent="Working…";
     if(button.dataset.action==="validate"){const result=await api(`/api/timetable-versions/${id}/validate`,{method:"POST",body:"{}"});box.textContent=JSON.stringify(result,null,2);}
