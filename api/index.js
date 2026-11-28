@@ -619,12 +619,17 @@ app.post("/api/whatsapp/webhook", asyncRoute(async (req, res) => {
     try {
       const sender=String(message.from || "").replace(/\D/g,"");
       const text=String(message.text?.body || "").trim().toUpperCase();
-      if (!sender || !["TODAY","MY TIMETABLE","WEEK","HELP","LINK"].includes(text)) continue;
+      if (!sender || !["TODAY","MY TIMETABLE","WEEK","HELP","LINK","STOP"].includes(text)) continue;
+      if (text === "STOP") {
+        const optedOut = await query("UPDATE teachers SET whatsapp_opt_in=FALSE,whatsapp_verified_at=NULL WHERE replace(phone_e164, chr(43), '')=$1 AND is_active=TRUE AND whatsapp_opt_in=TRUE RETURNING id",[sender]);
+        await sendWhatsAppMessage(sender, optedOut.rowCount ? "You have been opted out of ClassTime timetable notifications. Contact your school administrator if you want to opt in again." : "No active ClassTime WhatsApp subscription was found for this number.");
+        continue;
+      }
       const teacherResult=await query(
         `SELECT t.id,t.school_id,t.full_name,t.whatsapp_verified_at,s.timezone
          FROM teachers t JOIN schools s ON s.id=t.school_id
          WHERE replace(t.phone_e164,'+','')=$1
-           AND t.whatsapp_opt_in=TRUE AND t.whatsapp_verified_at IS NOT NULL AND t.is_active=TRUE
+           AND t.whatsapp_opt_in=TRUE AND t.is_active=TRUE
          LIMIT 2`,[sender]
       );
       if (teacherResult.rowCount!==1) {
@@ -632,21 +637,29 @@ app.post("/api/whatsapp/webhook", asyncRoute(async (req, res) => {
         continue;
       }
       const teacher=teacherResult.rows[0];
+      if(text==="LINK") {
+        if (teacher.whatsapp_verified_at) await sendWhatsAppMessage(sender,"Your WhatsApp number is already linked to your ClassTime account.");
+        else {
+          await query("UPDATE teachers SET whatsapp_verified_at=NOW() WHERE id=$1 AND school_id=$2 AND whatsapp_opt_in=TRUE",[teacher.id,teacher.school_id]);
+          await sendWhatsAppMessage(sender,"Your WhatsApp number is now linked to your ClassTime teacher account. Send TODAY or MY TIMETABLE whenever you need your schedule.");
+        }
+        continue;
+      }
       if(!teacher.whatsapp_verified_at) {
-        await query("UPDATE teachers SET whatsapp_verified_at=NOW() WHERE id=$1 AND school_id=$2 AND whatsapp_opt_in=TRUE",[teacher.id,teacher.school_id]);
-        if(text==="LINK") { await sendWhatsAppMessage(sender,"Your WhatsApp number is now linked to your ClassTime teacher account. Send TODAY or MY TIMETABLE whenever you need your schedule."); continue; }
-      } else if(text==="LINK") { await sendWhatsAppMessage(sender,"Your WhatsApp number is already linked to your ClassTime account."); continue; }
+        await sendWhatsAppMessage(sender,"Please send LINK first to verify this number before requesting timetable updates.");
+        continue;
+      }
       if(text==="HELP") { await sendWhatsAppMessage(sender,"ClassTime commands:\nTODAY — today's lessons\nMY TIMETABLE or WEEK — your weekly timetable"); continue; }
       const dayResult=await query("SELECT EXTRACT(ISODOW FROM NOW() AT TIME ZONE $1)::int AS day",[teacher.timezone || "Africa/Accra"]);
       const day=dayResult.rows[0].day;
       const result=await query(
         `SELECT e.day_of_week,e.starts_at,e.ends_at,c.display_name AS class_name,su.name AS subject_name
-         FROM timetable_versions v JOIN timetable_entries e ON e.version_id=v.id AND e.school_id=v.school_id
+         FROM timetable_versions v JOIN schools sc ON sc.id=v.school_id JOIN timetable_entries e ON e.version_id=v.id AND e.school_id=v.school_id
          JOIN school_classes c ON c.id=e.class_id AND c.school_id=e.school_id
          JOIN subjects su ON su.id=e.subject_id AND su.school_id=e.school_id
          WHERE v.school_id=$1 AND v.status='published' AND e.teacher_id=$2
-           AND (v.effective_from IS NULL OR v.effective_from<=CURRENT_DATE)
-           AND (v.effective_to IS NULL OR v.effective_to>=CURRENT_DATE)
+           AND (v.effective_from IS NULL OR v.effective_from<=(NOW() AT TIME ZONE sc.timezone)::date)
+           AND (v.effective_to IS NULL OR v.effective_to>=(NOW() AT TIME ZONE sc.timezone)::date)
            AND ($3::boolean=FALSE OR e.day_of_week=$4)
          ORDER BY e.day_of_week,e.starts_at`,
         [teacher.school_id,teacher.id,text==="TODAY",day]
