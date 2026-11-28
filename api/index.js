@@ -216,7 +216,7 @@ app.post("/api/teachers", auth(["owner","school_admin"]), asyncRoute(async (req,
   const input=z.object({
     full_name:z.string().min(2).max(120),email:z.string().email().max(254),
     initial_password:z.string().min(12).max(128),staff_code:z.string().max(40).optional().nullable(),
-    phone_e164:z.string().regex(/^\\+[1-9]\\d{7,14}$/).optional().nullable(),
+    phone_e164:z.string().regex(/^\+[1-9]\d{7,14}$/).optional().nullable(),
     whatsapp_opt_in:z.boolean().default(false)
   }).safeParse(req.body);
   if(!input.success) return res.status(400).json({error:"Provide a name, valid email, 12+ character initial password and optional E.164 phone number."});
@@ -387,8 +387,8 @@ app.post("/api/timetable-versions/:versionId/entries", auth(adminRoles), asyncRo
   const input = z.object({
     class_id:z.string().uuid(), subject_id:z.string().uuid(), teacher_id:z.string().uuid(),
     day_of_week:z.number().int().min(1).max(6), period_number:z.number().int().min(1).max(12),
-    starts_at:z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$/),
-    ends_at:z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$/),
+    starts_at:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/),
+    ends_at:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/),
     room:z.string().max(80).optional().nullable()
   }).safeParse(req.body);
   if (!input.success) return res.status(400).json({ error: "Invalid lesson details." });
