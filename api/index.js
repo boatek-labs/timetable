@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 const helmet = require("helmet");
 const cors = require("cors");
 const rateLimit = require("express-rate-limit");
@@ -51,6 +52,7 @@ function auth(requiredRoles = []) {
     const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
     if (!token) return res.status(401).json({ error: "Authentication required." });
     try {
+      if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) return res.status(503).json({ error: "Authentication is not configured." });
       const claims = jwt.verify(token, process.env.JWT_SECRET);
       const result = await query(
         "SELECT id, school_id, full_name, email, role FROM users WHERE id=$1 AND school_id=$2 AND is_active=TRUE",
@@ -159,7 +161,181 @@ app.post("/api/imports/preview", auth(adminRoles), upload.single("timetable"), a
   res.json({ filename: req.file.originalname, preview, message: "Import extracted. Review and map every class, teacher, subject, day and period before validation or publication." });
 }));
 
+
+const bootstrapSchema = z.object({
+  secret: z.string().min(20),
+  school_name: z.string().min(2).max(160),
+  school_slug: z.string().regex(/^[a-z0-9-]{3,80}$/),
+  owner_name: z.string().min(2).max(120),
+  owner_email: z.string().email().max(254),
+  owner_password: z.string().min(12).max(128)
+});
+
+// First-school bootstrap is available only while the database has no schools.
+app.post("/api/setup/bootstrap", asyncRoute(async (req, res) => {
+  const input = bootstrapSchema.safeParse(req.body);
+  if (!input.success) return res.status(400).json({ error: "Provide valid school and owner details. Owner password must be at least 12 characters." });
+  if (!process.env.BOOTSTRAP_SECRET || input.data.secret !== process.env.BOOTSTRAP_SECRET) return res.status(403).json({ error: "Bootstrap authorization failed." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const existing = await client.query("SELECT 1 FROM schools LIMIT 1");
+    if (existing.rowCount) { await client.query("ROLLBACK"); return res.status(409).json({ error: "Initial setup has already been completed." }); }
+    const school = await client.query(
+      "INSERT INTO schools(name,slug) VALUES($1,$2) RETURNING id,name,slug",
+      [input.data.school_name, input.data.school_slug]
+    );
+    const passwordHash = await bcrypt.hash(input.data.owner_password, 12);
+    const owner = await client.query(
+      "INSERT INTO users(school_id,full_name,email,password_hash,role) VALUES($1,$2,lower($3),$4,'owner') RETURNING id,full_name,email,role",
+      [school.rows[0].id, input.data.owner_name, input.data.owner_email, passwordHash]
+    );
+    await client.query("COMMIT");
+    res.status(201).json({ school: school.rows[0], owner: owner.rows[0], message: "School workspace created. Remove BOOTSTRAP_SECRET from deployment settings after setup." });
+  } catch (error) { await client.query("ROLLBACK"); throw error; }
+  finally { client.release(); }
+}));
+
+app.get("/api/timetable-versions", auth(adminRoles), asyncRoute(async (req, res) => {
+  const { rows } = await query(
+    `SELECT v.id,v.version_number,v.title,v.status,v.effective_from,v.effective_to,v.created_at,
+      a.label AS academic_year,COUNT(e.id)::int AS lesson_count
+     FROM timetable_versions v
+     JOIN academic_years a ON a.id=v.academic_year_id AND a.school_id=v.school_id
+     LEFT JOIN timetable_entries e ON e.version_id=v.id AND e.school_id=v.school_id
+     WHERE v.school_id=$1
+     GROUP BY v.id,a.label ORDER BY v.created_at DESC`,
+    [req.user.school_id]
+  );
+  res.json({ versions: rows });
+}));
+
+app.post("/api/timetable-versions", auth(adminRoles), asyncRoute(async (req, res) => {
+  const input = z.object({
+    academic_year_id: z.string().uuid(),
+    term_id: z.string().uuid().optional().nullable(),
+    title: z.string().min(3).max(140),
+    effective_from: z.string().date().optional().nullable(),
+    effective_to: z.string().date().optional().nullable()
+  }).safeParse(req.body);
+  if (!input.success) return res.status(400).json({ error: "Enter a valid academic year, title and effective date range." });
+  const year = await query("SELECT id FROM academic_years WHERE id=$1 AND school_id=$2", [input.data.academic_year_id, req.user.school_id]);
+  if (!year.rowCount) return res.status(404).json({ error: "Academic year not found in this school." });
+  if (input.data.term_id) {
+    const term = await query("SELECT id FROM terms WHERE id=$1 AND school_id=$2 AND academic_year_id=$3", [input.data.term_id, req.user.school_id, input.data.academic_year_id]);
+    if (!term.rowCount) return res.status(400).json({ error: "The selected term does not belong to this academic year." });
+  }
+  const result = await query(
+    `INSERT INTO timetable_versions(school_id,academic_year_id,term_id,version_number,title,effective_from,effective_to,created_by)
+     VALUES($1,$2,$3,(SELECT COALESCE(MAX(version_number),0)+1 FROM timetable_versions WHERE school_id=$1 AND academic_year_id=$2),$4,$5,$6,$7)
+     RETURNING id,version_number,title,status`,
+    [req.user.school_id,input.data.academic_year_id,input.data.term_id || null,input.data.title,input.data.effective_from || null,input.data.effective_to || null,req.user.id]
+  );
+  res.status(201).json({ version: result.rows[0] });
+}));
+
+app.post("/api/timetable-versions/:versionId/entries", auth(adminRoles), asyncRoute(async (req, res) => {
+  const input = z.object({
+    class_id:z.string().uuid(), subject_id:z.string().uuid(), teacher_id:z.string().uuid(),
+    day_of_week:z.number().int().min(1).max(6), period_number:z.number().int().min(1).max(12),
+    starts_at:z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$/),
+    ends_at:z.string().regex(/^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$/),
+    room:z.string().max(80).optional().nullable()
+  }).safeParse(req.body);
+  if (!input.success) return res.status(400).json({ error: "Invalid lesson details." });
+  if (input.data.ends_at <= input.data.starts_at) return res.status(400).json({ error: "Lesson end time must be after its start time." });
+  const version = await query("SELECT id,academic_year_id,status FROM timetable_versions WHERE id=$1 AND school_id=$2", [req.params.versionId,req.user.school_id]);
+  if (!version.rowCount) return res.status(404).json({ error: "Timetable version not found." });
+  if (!["draft","review"].includes(version.rows[0].status)) return res.status(409).json({ error: "Only draft or review versions can be edited." });
+  const assignment = await query(
+    `SELECT 1 FROM teacher_assignments
+     WHERE school_id=$1 AND academic_year_id=$2 AND class_id=$3 AND subject_id=$4 AND teacher_id=$5
+       AND (effective_from IS NULL OR effective_from<=CURRENT_DATE)
+       AND (effective_to IS NULL OR effective_to>=CURRENT_DATE) LIMIT 1`,
+    [req.user.school_id,version.rows[0].academic_year_id,input.data.class_id,input.data.subject_id,input.data.teacher_id]
+  );
+  if (!assignment.rowCount) return res.status(400).json({ error: "This teacher is not assigned to this subject and class for the selected academic year. Update teacher assignments first." });
+  const clash = await query(
+    `SELECT id FROM timetable_entries WHERE school_id=$1 AND version_id=$2 AND day_of_week=$3
+      AND (teacher_id=$4 OR class_id=$5) AND starts_at < $7::time AND ends_at > $6::time LIMIT 1`,
+    [req.user.school_id,req.params.versionId,input.data.day_of_week,input.data.teacher_id,input.data.class_id,input.data.starts_at,input.data.ends_at]
+  );
+  if (clash.rowCount) return res.status(409).json({ error: "This lesson overlaps another lesson for the same teacher or class." });
+  const result = await query(
+    `INSERT INTO timetable_entries(school_id,version_id,class_id,subject_id,teacher_id,day_of_week,period_number,starts_at,ends_at,room)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+    [req.user.school_id,req.params.versionId,input.data.class_id,input.data.subject_id,input.data.teacher_id,input.data.day_of_week,input.data.period_number,input.data.starts_at,input.data.ends_at,input.data.room || null]
+  );
+  res.status(201).json({ entry_id: result.rows[0].id });
+}));
+
+app.post("/api/timetable-versions/:versionId/validate", auth(adminRoles), asyncRoute(async (req, res) => {
+  const version = await query("SELECT id,academic_year_id,status FROM timetable_versions WHERE id=$1 AND school_id=$2", [req.params.versionId,req.user.school_id]);
+  if (!version.rowCount) return res.status(404).json({ error: "Timetable version not found." });
+  const [empty, teacherClashes, classClashes, unassigned] = await Promise.all([
+    query("SELECT COUNT(*)::int AS count FROM timetable_entries WHERE school_id=$1 AND version_id=$2", [req.user.school_id,req.params.versionId]),
+    query(`SELECT COUNT(*)::int AS count FROM timetable_entries a JOIN timetable_entries b
+      ON a.version_id=b.version_id AND a.id<b.id AND a.teacher_id=b.teacher_id AND a.day_of_week=b.day_of_week
+      AND a.starts_at<b.ends_at AND a.ends_at>b.starts_at WHERE a.school_id=$1 AND a.version_id=$2`,[req.user.school_id,req.params.versionId]),
+    query(`SELECT COUNT(*)::int AS count FROM timetable_entries a JOIN timetable_entries b
+      ON a.version_id=b.version_id AND a.id<b.id AND a.class_id=b.class_id AND a.day_of_week=b.day_of_week
+      AND a.starts_at<b.ends_at AND a.ends_at>b.starts_at WHERE a.school_id=$1 AND a.version_id=$2`,[req.user.school_id,req.params.versionId]),
+    query(`SELECT COUNT(*)::int AS count FROM timetable_entries e
+      WHERE e.school_id=$1 AND e.version_id=$2 AND NOT EXISTS (
+        SELECT 1 FROM teacher_assignments a WHERE a.school_id=e.school_id AND a.academic_year_id=$3
+          AND a.class_id=e.class_id AND a.subject_id=e.subject_id AND a.teacher_id=e.teacher_id
+          AND (a.effective_from IS NULL OR a.effective_from<=CURRENT_DATE)
+          AND (a.effective_to IS NULL OR a.effective_to>=CURRENT_DATE))`,
+      [req.user.school_id,req.params.versionId,version.rows[0].academic_year_id])
+  ]);
+  const report = { lessonCount:empty.rows[0].count, teacherClashes:teacherClashes.rows[0].count, classClashes:classClashes.rows[0].count, unassignedLessons:unassigned.rows[0].count };
+  const valid = report.lessonCount > 0 && report.teacherClashes === 0 && report.classClashes === 0 && report.unassignedLessons === 0;
+  await query("UPDATE timetable_versions SET status=$3 WHERE id=$1 AND school_id=$2 AND status IN ('draft','review')",[req.params.versionId,req.user.school_id,valid?"review":"draft"]);
+  res.json({ valid, report, message: valid ? "Validation passed. The version is ready for administrator approval and publication." : "Resolve all reported issues before publishing." });
+}));
+
+app.post("/api/timetable-versions/:versionId/publish", auth(["owner","school_admin"]), asyncRoute(async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query("SELECT * FROM timetable_versions WHERE id=$1 AND school_id=$2 FOR UPDATE",[req.params.versionId,req.user.school_id]);
+    if (!found.rowCount) { await client.query("ROLLBACK"); return res.status(404).json({error:"Timetable version not found."}); }
+    const version = found.rows[0];
+    if (version.status !== "review") { await client.query("ROLLBACK"); return res.status(409).json({error:"Run validation successfully before publishing."}); }
+    const count = await client.query("SELECT COUNT(*)::int AS count FROM timetable_entries WHERE school_id=$1 AND version_id=$2",[req.user.school_id,version.id]);
+    if (!count.rows[0].count) { await client.query("ROLLBACK"); return res.status(400).json({error:"An empty timetable cannot be published."}); }
+    const clashes = await client.query(
+      `SELECT COUNT(*)::int AS count FROM (
+        SELECT a.id FROM timetable_entries a JOIN timetable_entries b ON a.version_id=b.version_id AND a.id<b.id
+        AND a.day_of_week=b.day_of_week AND (a.teacher_id=b.teacher_id OR a.class_id=b.class_id)
+        AND a.starts_at<b.ends_at AND a.ends_at>b.starts_at
+        WHERE a.school_id=$1 AND a.version_id=$2) conflicts`,
+      [req.user.school_id,version.id]
+    );
+    if (clashes.rows[0].count) { await client.query("ROLLBACK"); return res.status(409).json({error:"Timetable conflicts were found. Validate and resolve them before publishing."}); }
+    await client.query("UPDATE timetable_versions SET status='archived' WHERE school_id=$1 AND academic_year_id=$2 AND status='published'",[req.user.school_id,version.academic_year_id]);
+    await client.query("UPDATE timetable_versions SET status='published',published_by=$3,published_at=NOW() WHERE id=$1 AND school_id=$2",[version.id,req.user.school_id,req.user.id]);
+    await client.query(
+      `INSERT INTO notification_queue(school_id,teacher_id,channel,template_name,payload)
+       SELECT DISTINCT $1,t.id,'whatsapp','timetable_update',
+         jsonb_build_object('version_id',$2::text,'version_title',$3,'effective_from',$4::text)
+       FROM timetable_entries e JOIN teachers t ON t.id=e.teacher_id AND t.school_id=e.school_id
+       WHERE e.school_id=$1 AND e.version_id=$2 AND t.whatsapp_opt_in=TRUE
+         AND t.whatsapp_verified_at IS NOT NULL AND t.phone_e164 IS NOT NULL`,
+      [req.user.school_id,version.id,version.title,version.effective_from]
+    );
+    await client.query(
+      "INSERT INTO audit_logs(school_id,actor_user_id,action,entity_type,entity_id,details) VALUES($1,$2,'timetable.published','timetable_version',$3,$4::jsonb)",
+      [req.user.school_id,req.user.id,version.id,JSON.stringify({title:version.title,lessonCount:count.rows[0].count})]
+    );
+    await client.query("COMMIT");
+    res.json({published:true,version_id:version.id,queuedNotifications:true,message:"Timetable published. WhatsApp updates for opted-in, verified teachers have been queued for delivery."});
+  } catch(error) { await client.query("ROLLBACK"); throw error; }
+  finally { client.release(); }
+}));
+
 app.get("/api/whatsapp/webhook", (req, res) => {
+
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
